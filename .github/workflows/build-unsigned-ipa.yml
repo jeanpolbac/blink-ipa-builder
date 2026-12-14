@@ -47,6 +47,68 @@ jobs:
           cp template_setup.xcconfig developer_setup.xcconfig
           rm -rf Blink.xcodeproj/project.xcworkspace/xcshareddata/ || true
 
+      - name: Patch for free-Apple-ID sideloading (no App Group entitlement)
+        working-directory: src
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          # --- 1. BlinkPaths.m : group container + iCloud fallbacks ------------------
+          paths = pathlib.Path("BlinkConfig/BlinkPaths.m")
+          s = paths.read_text()
+
+          group_anchor = re.compile(
+              r"(?m)^([ \t]*)NSString \*path = \[fm containerURLForSecurityApplicationGroupIdentifier:groupID\]\.path;\n")
+          group_fallback = (
+              "\\1if (path == nil) {\n"
+              "\\1  // SIDELOAD_FALLBACK: a free Apple ID cannot hold the application-groups entitlement,\n"
+              "\\1  // so containerURLForSecurityApplicationGroupIdentifier: returns nil and every path\n"
+              "\\1  // derived from it (home, migrator file) is nil. Fall back to the app's own container.\n"
+              "\\1  NSURL *support = [[fm URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask] firstObject];\n"
+              "\\1  path = [support URLByAppendingPathComponent:@\"BlinkGroup\" isDirectory:YES].path;\n"
+              "\\1  [fm createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:nil];\n"
+              "\\1}\n"
+          )
+          s, n1 = group_anchor.subn(lambda m: m.group(0) + m.expand(group_fallback), s)
+
+          icloud_anchor = re.compile(
+              r"(?m)^([ \t]*)NSString \*path = \[\[fm URLForUbiquityContainerIdentifier:iCloudID\] URLByAppendingPathComponent:@\"Documents\"\]\.path;\n")
+          icloud_fallback = (
+              "\\1if (path == nil) {\n"
+              "\\1  // SIDELOAD_FALLBACK: no iCloud entitlement on a free Apple ID.\n"
+              "\\1  path = [[self groupContainerPath] stringByAppendingPathComponent:@\"iCloudDocuments\"];\n"
+              "\\1}\n"
+          )
+          s, n2 = icloud_anchor.subn(lambda m: m.group(0) + m.expand(icloud_fallback), s)
+
+          print(f"BlinkPaths.m: group fallbacks={n1} icloud fallbacks={n2}")
+          if n1 != 1 or n2 != 1:
+              sys.exit("anchors not found exactly once - upstream changed, review patch")
+          paths.write_text(s)
+
+          # --- 2. Migrator.swift : skip legacy chain on a fresh sideload --------------
+          mig = pathlib.Path("Blink/Migrator/Migrator.swift")
+          m = mig.read_text()
+          m, n3 = re.subn(
+              r"[ \t]*@objc static func perform\(\) \{.*?\n[ \t]*\}\n",
+              ("  @objc static func perform() {\n"
+               "    // SIDELOAD_FALLBACK: the legacy steps depend on App Group / File Provider state a\n"
+               "    // free-Apple-ID build cannot have, and a sideloaded install is always fresh.\n"
+               "    // Stamp the schema as current so first launch boots instead of trapping.\n"
+               "    let migratorFileURL = URL(fileURLWithPath: BlinkPaths.groupContainerPath()).appendingPathComponent(\".migrator\")\n"
+               "    try? \"1870\".data(using: .utf8)?.write(to: migratorFileURL, options: [.atomic, .noFileProtection])\n"
+               "  }\n"),
+              m, count=1, flags=re.S)
+          print(f"Migrator.swift: rewrites={n3}")
+          if n3 != 1:
+              sys.exit("Migrator.perform anchor not found - upstream changed, review patch")
+          mig.write_text(m)
+          print("patch applied")
+          PY
+          git --no-pager diff --stat
+          git --no-pager diff -- BlinkConfig/BlinkPaths.m Blink/Migrator/Migrator.swift | head -90
+
       - name: Archive unsigned
         working-directory: src
         run: |
@@ -74,6 +136,7 @@ jobs:
             Payload/Blink.app/Info.plist || true
           /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' \
             Payload/Blink.app/Info.plist || true
+          shasum -a 256 Blink-unsigned.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
