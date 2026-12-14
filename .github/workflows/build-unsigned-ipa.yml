@@ -1,0 +1,87 @@
+name: build-unsigned-ipa
+
+on:
+  workflow_dispatch:
+    inputs:
+      xcode:
+        description: "Xcode app to select"
+        default: "Xcode_16.4.app"
+        required: false
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 150
+    steps:
+      - name: Clone Blink (recursive, shallow)
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --recurse-submodules --shallow-submodules \
+            https://github.com/blinksh/blink.git src
+          cd src && git log -1 --format='%H %ci %s'
+
+      - name: Select Xcode
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s "/Applications/${{ inputs.xcode }}/Contents/Developer" || \
+            sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          xcodebuild -version
+          xcodebuild -list -project src/Blink.xcodeproj
+
+      - name: Resolve Swift packages (frameworks)
+        working-directory: src
+        run: ./get_frameworks.sh
+
+      - name: Fetch resources (vim runtime)
+        working-directory: src
+        run: ./get_resources.sh
+
+      - name: Prepare xcconfig
+        working-directory: src
+        run: |
+          set -euo pipefail
+          cp template_setup.xcconfig developer_setup.xcconfig
+          rm -rf Blink.xcodeproj/project.xcworkspace/xcshareddata/ || true
+
+      - name: Archive unsigned
+        working-directory: src
+        run: |
+          set -o pipefail
+          xcodebuild archive \
+            -project Blink.xcodeproj \
+            -scheme Blink \
+            -sdk iphoneos \
+            -configuration Debug \
+            -archivePath "$PWD/build/Blink.xcarchive" \
+            IPHONEOS_DEPLOYMENT_TARGET=16.1 \
+            CODE_SIGN_IDENTITY='' \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            ONLY_ACTIVE_ARCH=NO 2>&1 | tee build.log | tail -120
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          mkdir -p Payload
+          cp -R src/build/Blink.xcarchive/Products/Applications/Blink.app Payload/
+          zip -qry Blink-unsigned.ipa Payload
+          ls -lh Blink-unsigned.ipa
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \
+            Payload/Blink.app/Info.plist || true
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' \
+            Payload/Blink.app/Info.plist || true
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Blink-unsigned-ipa
+          path: Blink-unsigned.ipa
+          retention-days: 7
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: src/build.log
+          retention-days: 7
