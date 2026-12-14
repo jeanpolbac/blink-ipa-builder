@@ -5,12 +5,12 @@ on:
     inputs:
       xcode:
         description: "Xcode app to select"
-        default: "Xcode_16.4.app"
+        default: "Xcode_26.6.app"
         required: false
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-26-arm64
     timeout-minutes: 150
     steps:
       - name: Clone Blink (recursive, shallow)
